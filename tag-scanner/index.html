@@ -174,6 +174,20 @@
       <div id="sticker-qr-hint" class="hidden" style="font-size:0.8rem;color:var(--muted);text-align:center;margin-top:-0.5rem;">Long-press (or right-click) the QR code above and choose Save/Download, then import it into Print Master.</div>
       <img id="label-preview" class="label-preview hidden" alt="Label printer preview">
       <div id="label-preview-hint" class="hidden" style="font-size:0.8rem;color:var(--muted);text-align:center;margin-top:-0.5rem;margin-bottom:0.75rem;">Preview of what prints to the label printer (Settings &rarr; Label Printer sets the size).</div>
+      <!-- Custom tag: pick what goes on the label. Choices are remembered
+           on this device (settings.labelFields) and the preview redraws on
+           every change. -->
+      <fieldset id="label-options" class="label-options hidden">
+        <legend>What to print</legend>
+        <div class="label-options-checks">
+          <label><input type="checkbox" data-label-field="name"> Name</label>
+          <label><input type="checkbox" data-label-field="price"> Price</label>
+          <label><input type="checkbox" data-label-field="qr"> QR code</label>
+          <label><input type="checkbox" data-label-field="size"> Size</label>
+          <label><input type="checkbox" data-label-field="brand"> Brand</label>
+        </div>
+        <input type="text" id="label-custom-text" placeholder="Custom text (replaces the name on this tag)">
+      </fieldset>
       <!-- Printing is a real, physical, wasted label if the preview above
            was wrong, so Print stays disabled (js/app.js) until both a
            preview has been built AND a printer is connected - there's

@@ -100,6 +100,8 @@ const stickerQr = document.getElementById('sticker-qr');
 const stickerQrHint = document.getElementById('sticker-qr-hint');
 const labelPreview = document.getElementById('label-preview');
 const labelPreviewHint = document.getElementById('label-preview-hint');
+const labelOptions = document.getElementById('label-options');
+const labelCustomText = document.getElementById('label-custom-text');
 const btnConfirmPrint = document.getElementById('btn-confirm-print');
 const printWarning = document.getElementById('print-warning');
 btnPrintSticker.classList.remove('hidden');
@@ -622,6 +624,7 @@ function showMatchCard(record, matchType = 'text', score = null) {
   labelPreview.classList.add('hidden');
   labelPreview.removeAttribute('src');
   labelPreviewHint.classList.add('hidden');
+  labelOptions.classList.add('hidden');
   pendingLabelCanvas = null;
   updatePrintButtonState();
 
@@ -1535,7 +1538,29 @@ function labelPixelSize() {
 // left over after those two, so a small label stays uncluttered and a
 // bigger one fills in more detail rather than forcing a fixed field set
 // that either wastes blank space or has to shrink to cram in.
-async function buildLabelCanvas(record) {
+const DEFAULT_LABEL_FIELDS = { name: true, price: true, qr: true, size: true, brand: true };
+
+// Which parts go on the label - the "What to print" checkboxes, saved per
+// device. Missing keys fall back to everything-on (the original layout).
+function getLabelFields() {
+  return { ...DEFAULT_LABEL_FIELDS, ...(getSettings().labelFields || {}) };
+}
+
+// Largest font (px), from startPx down to minPx, at which `text` wraps
+// into <= maxLines within maxWidth without being cut off and fits
+// maxHeight - used when the QR is off and the text has the whole label
+// to itself (e.g. a name-only tag prints as big as the label allows).
+function fitFontSize(ctx, text, maxWidth, maxHeight, maxLines, startPx, minPx) {
+  for (let px = startPx; px > minPx; px -= 1) {
+    ctx.font = `bold ${px}px sans-serif`;
+    const lines = wrapTextLines(ctx, text, maxWidth, maxLines);
+    const fits = lines.every(l => ctx.measureText(l).width <= maxWidth) && !lines[lines.length - 1]?.endsWith('…');
+    if (fits && lines.length * Math.round(px * 1.1) <= maxHeight) return px;
+  }
+  return minPx;
+}
+
+async function buildLabelCanvas(record, fields = getLabelFields(), customText = '') {
   const { width, height } = labelPixelSize();
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -1549,76 +1574,92 @@ async function buildLabelCanvas(record) {
   // Settings -> Label Printer's "Shift Left" calibration knob - compensates
   // for the printer's actual paper being narrower than Width (mm) above
   // without needing an exact measurement: everything drawn after this
-  // translate lands that many px further left, so whatever's cut off past
-  // the real paper's right edge (previously the QR, pinned to the right)
-  // moves into the printable area instead. The canvas's own declared
+  // translate lands that many px further left. The canvas's own declared
   // width/height sent to the printer is unchanged - only where content
   // sits within it shifts.
   const offsetMm = parseFloat(getSettings().labelOffsetMm) || 0;
   const offsetPx = Math.round(offsetMm * phomemo.PX_PER_MM);
   if (offsetPx) ctx.translate(-offsetPx, 0);
 
-  const description = record.item || record.name || '';
-  const price = record.price ? `$${record.price}` : '';
+  const custom = (customText || '').trim();
+  const description = custom || (fields.name ? (record.item || record.name || '') : '');
+  const price = fields.price && record.price ? `$${record.price}` : '';
   const code = record.uniqueId || record.id;
+  const showQr = fields.qr && !!code;
+  const extras = [['size', 'Size', record.size], ['brand', 'Brand', record.brand]]
+    .filter(([key, , value]) => fields[key] && value);
 
-  const descFontPx = Math.max(10, Math.round(width / 16));
-  const lineHeight = Math.round(descFontPx * 1.1);
-  const priceFontPx = Math.max(14, Math.round(width / 10.5));
   const margin = Math.max(4, Math.round(width / 40));
+  const usableHeight = height - margin * 2;
 
-  // As large as legibly possible, capped two ways: by the label's height
-  // (minus top/bottom margin) and by roughly half its width, so the text
-  // column on the left never gets crushed to nothing. The margin on every
-  // side isn't just visual breathing room - a QR code needs that white
-  // "quiet zone" around it to scan reliably at all, so this also keeps it
-  // off the label's physical edge (where a die-cut label is most likely
-  // to be trimmed slightly short or peel oddly).
-  const qrSize = Math.max(24, Math.min(height - margin * 2, Math.round(width / 2) - margin));
+  // QR: as large as legibly possible, capped by the label's height and by
+  // roughly half its width so the text column never gets crushed. The
+  // margin doubles as the QR's required white quiet zone.
+  const qrSize = showQr ? Math.max(24, Math.min(usableHeight, Math.round(width / 2) - margin)) : 0;
   const qrX = width - margin - qrSize;
   const qrY = Math.round((height - qrSize) / 2);
-  const textColWidth = Math.max(10, qrX - margin * 2);
+  const textColWidth = showQr ? Math.max(10, qrX - margin * 2) : width - margin * 2;
+
+  const baseFontPx = Math.max(10, Math.round(width / 16));
+  const extraLineHeight = Math.round(baseFontPx * 1.1);
+  let descFontPx = baseFontPx;
+  let priceFontPx = Math.max(14, Math.round(width / 10.5));
+
+  // Without a QR the text gets the whole label, centered, and the main
+  // line scales up into the room the QR used to take.
+  if (!showQr) {
+    const reserved = (price ? priceFontPx * 1.3 : 0) + extras.length * extraLineHeight;
+    if (description) {
+      const startPx = Math.round(usableHeight * (price || extras.length ? 0.45 : 0.8));
+      descFontPx = fitFontSize(ctx, description, textColWidth, Math.max(baseFontPx, usableHeight - reserved), 3, startPx, baseFontPx);
+    } else if (price && !extras.length) {
+      priceFontPx = fitFontSize(ctx, price, textColWidth, usableHeight, 1, Math.round(usableHeight * 0.8), priceFontPx);
+    }
+  }
+  const lineHeight = Math.round(descFontPx * 1.1);
 
   ctx.font = `bold ${descFontPx}px sans-serif`;
-  const descLines = wrapTextLines(ctx, description, textColWidth, 3);
-  const priceGap = Math.round(priceFontPx * 0.3);
-  const usedByCore = descLines.length * lineHeight + priceGap + priceFontPx;
-  let remaining = (height - margin * 2) - usedByCore;
+  const descLines = description ? wrapTextLines(ctx, description, textColWidth, 3) : [];
+  const priceGap = price && descLines.length ? Math.round(priceFontPx * 0.3) : 0;
+  const usedByCore = descLines.length * lineHeight + (price ? priceGap + priceFontPx : 0);
+  let remaining = usableHeight - usedByCore;
 
-  // Not bold - secondary to the description/price, and measured with
-  // wrapTextLines(..., 1) purely for its ellipsis-if-too-long handling,
-  // not because a Size or Brand value is expected to wrap.
-  ctx.font = `${descFontPx}px sans-serif`;
+  // Size/Brand only if ticked and there's vertical room left over. Not
+  // bold - secondary to the name/price.
+  ctx.font = `${baseFontPx}px sans-serif`;
   const extraLines = [];
-  for (const [label, value] of [['Size', record.size], ['Brand', record.brand]]) {
-    if (!value || remaining < lineHeight) continue;
+  for (const [, label, value] of extras) {
+    if (remaining < extraLineHeight) break;
     const [line] = wrapTextLines(ctx, `${label}: ${value}`, textColWidth, 1);
     extraLines.push(line);
-    remaining -= lineHeight;
+    remaining -= extraLineHeight;
   }
 
-  const textBlockHeight = usedByCore + extraLines.length * lineHeight;
-
-  ctx.textAlign = 'left';
+  const textBlockHeight = usedByCore + extraLines.length * extraLineHeight;
+  const textX = showQr ? margin : Math.round(width / 2);
+  ctx.textAlign = showQr ? 'left' : 'center';
   ctx.textBaseline = 'top';
   let y = Math.max(margin, Math.round((height - textBlockHeight) / 2));
   ctx.font = `bold ${descFontPx}px sans-serif`;
   for (const line of descLines) {
-    ctx.fillText(line, margin, y);
+    ctx.fillText(line, textX, y);
     y += lineHeight;
   }
-  ctx.font = `${descFontPx}px sans-serif`;
+  ctx.font = `${baseFontPx}px sans-serif`;
   for (const line of extraLines) {
-    ctx.fillText(line, margin, y);
-    y += lineHeight;
+    ctx.fillText(line, textX, y);
+    y += extraLineHeight;
+  }
+  if (price) {
+    ctx.font = `bold ${priceFontPx}px sans-serif`;
+    ctx.fillText(price, textX, y + priceGap);
   }
 
-  ctx.font = `bold ${priceFontPx}px sans-serif`;
-  ctx.fillText(price, margin, y + priceGap);
-
-  const qrDataUrl = await QRCode.toDataURL(code, { width: qrSize * 2, margin: 0 });
-  const qrImg = await loadImageFromSrc(qrDataUrl);
-  ctx.drawImage(qrImg, qrX, qrY, qrSize, qrSize);
+  if (showQr) {
+    const qrDataUrl = await QRCode.toDataURL(code, { width: qrSize * 2, margin: 0 });
+    const qrImg = await loadImageFromSrc(qrDataUrl);
+    ctx.drawImage(qrImg, qrX, qrY, qrSize, qrSize);
+  }
 
   return canvas;
 }
@@ -1664,21 +1705,49 @@ btnPrintSticker.addEventListener('click', async () => {
     // Built and shown every time, whether or not a printer is connected -
     // useful on its own for checking the layout (wrapping, QR size at the
     // current Settings -> Label Printer size) before ever pairing hardware.
-    try {
-      const label = await buildLabelCanvas(matchedRecord);
-      labelPreview.src = label.toDataURL('image/png');
-      labelPreview.classList.remove('hidden');
-      labelPreviewHint.classList.remove('hidden');
-
-      pendingLabelCanvas = label;
-      updatePrintButtonState();
-    } catch (printErr) {
-      toast('Label printer error: ' + printErr.message, 'error');
-    }
+    labelCustomText.value = '';
+    syncLabelOptionInputs();
+    labelOptions.classList.remove('hidden');
+    await renderLabelPreview();
   } catch (err) {
     toast('Print sticker error: ' + err.message, 'error');
   }
 });
+
+// Custom tag: the "What to print" panel under the preview. Ticking a box
+// or typing custom text redraws the preview right away, and the Print
+// button always sends whatever the preview currently shows.
+function syncLabelOptionInputs() {
+  const fields = getLabelFields();
+  labelOptions.querySelectorAll('[data-label-field]').forEach(cb => {
+    cb.checked = !!fields[cb.dataset.labelField];
+  });
+}
+
+async function renderLabelPreview() {
+  if (!matchedRecord) return;
+  try {
+    const label = await buildLabelCanvas(matchedRecord, getLabelFields(), labelCustomText.value);
+    labelPreview.src = label.toDataURL('image/png');
+    labelPreview.classList.remove('hidden');
+    labelPreviewHint.classList.remove('hidden');
+    pendingLabelCanvas = label;
+  } catch (printErr) {
+    toast('Label printer error: ' + printErr.message, 'error');
+  }
+  updatePrintButtonState();
+}
+
+labelOptions.addEventListener('change', e => {
+  const cb = e.target.closest('[data-label-field]');
+  if (!cb) return;
+  const settings = getSettings();
+  settings.labelFields = { ...getLabelFields(), [cb.dataset.labelField]: cb.checked };
+  saveSettings(settings);
+  renderLabelPreview();
+});
+
+labelCustomText.addEventListener('input', () => renderLabelPreview());
 
 btnConfirmPrint.addEventListener('click', async () => {
   if (!pendingLabelCanvas || !phomemo.isConnected()) return;
